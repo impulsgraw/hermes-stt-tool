@@ -1,0 +1,27 @@
+name: hermes-stt-tool
+version: 1.0.0
+description: >-
+  Expose a transcribe-audio tool that transcribes a local audio file with the
+  remote speech-to-text provider configured under the plugin's own `transcribe`
+  section in config.yaml (independent of the built-in `stt` section), then
+  writes the transcript into the agent workspace so the terminal sandbox can
+  read it.
+author: "Hermes STT Tool"
+provides_tools:
+  - transcribe-audio
+config_schema:
+  output_dir:
+    type: str
+    default: "transcripts"
+    label: "Transcript output directory"
+    description: >-
+      Directory, relative to the agent workspace, where transcript files are
+      written. The workspace is bind-mounted into the Docker terminal sandbox,
+      so the file is readable there too.
+  max_file_mb:
+    type: int
+    default: 25
+    label: "Maximum audio file size (MB)"
+    description: >-
+      Refuse audio files larger than this. Remote STT providers typically cap
+      uploads at 25 MB.
