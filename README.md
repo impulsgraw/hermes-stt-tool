@@ -72,6 +72,7 @@ plugins:
       settings:
         output_dir: transcripts   # relative to the agent workspace
         max_file_mb: 25
+        speaker_labels: true      # prefix diarized text with [Speaker N]
 ```
 
 ## Why a file, not just text?
@@ -98,6 +99,32 @@ hermes plugins enable hermes-stt-tool
 `$HERMES_HOME` is usually `~/.hermes`. Restart Hermes (or restart the gateway)
 after enabling so the new tool is discovered.
 
+## Tool parameters
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `path` | string (required) | — | Local audio file; URLs are rejected |
+| `language` | string | config | Language hint. Use `"auto"` to force auto-detection, overriding `transcribe.language`. ElevenLabs expects ISO-639-3 (`eng`, `spa`); other providers use ISO-639-1 (`en`, `es`) |
+| `prompt` | string | `transcribe.prompt` | Vocabulary hint. An empty string clears the config prompt. Supported by OpenAI, OpenRouter, Groq, Mistral, and DeepInfra |
+| `diarize` | boolean | `transcribe.<provider>.diarize` | Label different speakers. Supported by xAI and ElevenLabs |
+| `tag_audio_events` | boolean | `transcribe.elevenlabs.tag_audio_events` | Tag non-speech events such as `(laughter)`. ElevenLabs only |
+| `output_path` | string | timestamped file | Where to write the transcript |
+
+The model and provider are **not** tool parameters. They always come from the
+`transcribe` section in `config.yaml`, so the LLM cannot switch to a different
+model or provider per call.
+
+When `diarize` is enabled and `speaker_labels` is `true`, the transcript is
+formatted as:
+
+```text
+[Speaker 0] Hello, how are you?
+[Speaker 1] I'm fine, thanks.
+```
+
+Set `speaker_labels: false` to return the plain transcript even when the
+provider returns speaker metadata.
+
 ## Use
 
 Ask Hermes to transcribe a file, or call the tool directly:
@@ -105,7 +132,9 @@ Ask Hermes to transcribe a file, or call the tool directly:
 ```json
 {
   "path": "/workspace/downloads/meeting.ogg",
-  "model": "openai/whisper-large-v3-turbo"
+  "language": "auto",
+  "prompt": "Hermes, Teknium, Nous Research",
+  "diarize": true
 }
 ```
 
@@ -151,6 +180,28 @@ The plugin is designed to keep working across Hermes versions:
   plugin reads `$HERMES_HOME/config.yaml` directly with whichever YAML parser
   Hermes ships.
 
+## Options and capability errors
+
+The plugin validates the effective options against the configured provider and
+model before sending the request. If an option is not supported, the tool
+returns a detailed error instead of silently dropping it, for example:
+
+```json
+{
+  "success": false,
+  "error": "diarize is not supported by provider 'openai' (model 'whisper-1'). Supported providers: elevenlabs, xai. Remove the diarize argument or change transcribe.provider in config.yaml."
+}
+```
+
+Capability matrix:
+
+| Option | Supported providers |
+|---|---|
+| `language` | all remote providers |
+| `prompt` | `openai`, `openrouter`, `groq`, `mistral`, `deepinfra` |
+| `diarize` | `xai`, `elevenlabs` |
+| `tag_audio_events` | `elevenlabs` |
+
 ## Limitations
 
 - Remote providers only. `transcribe.provider: local`, `local_command`, and
@@ -158,6 +209,9 @@ The plugin is designed to keep working across Hermes versions:
 - Command providers (`transcribe.providers.<name>: type: command`) are not
   implemented.
 - Audio files larger than `max_file_mb` are refused before upload.
+- Diarization is implemented for xAI and ElevenLabs. Mistral's API supports
+  diarization, but this plugin does not send its diarization flag; OpenAI's
+  `gpt-4o-transcribe-diarize` model is not implemented.
 - For non-Docker remote backends (Modal, Daytona, Vercel Sandbox), the
   `sandbox_path` is best-effort; the file is written to the host workspace and
   the backend's file sync may need a terminal command to pick it up.

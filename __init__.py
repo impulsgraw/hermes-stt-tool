@@ -23,7 +23,19 @@ logger = logging.getLogger(__name__)
 _SETTINGS: Dict[str, Any] = {
     "output_dir": "transcripts",
     "max_file_mb": 25,
+    "speaker_labels": True,
 }
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
+    return bool(value)
+
 
 SCHEMA = {
     "name": "transcribe-audio",
@@ -44,11 +56,34 @@ SCHEMA = {
                     "/workspace/foo.ogg are mapped back to the host workspace."
                 ),
             },
-            "model": {
+            "language": {
                 "type": "string",
                 "description": (
-                    "Optional STT model override. Defaults to "
-                    "transcribe.<provider>.model in config.yaml."
+                    "Optional language hint (ISO-639-1, e.g. 'en', 'es'; ElevenLabs "
+                    "uses ISO-639-3, e.g. 'eng', 'spa'). Use 'auto' to force "
+                    "auto-detection, overriding transcribe.language in config.yaml."
+                ),
+            },
+            "prompt": {
+                "type": "string",
+                "description": (
+                    "Optional vocabulary hint (proper nouns, jargon). Defaults to "
+                    "transcribe.prompt in config.yaml. Supported by OpenAI, "
+                    "OpenRouter, Groq, Mistral, and DeepInfra."
+                ),
+            },
+            "diarize": {
+                "type": "boolean",
+                "description": (
+                    "Label different speakers. Defaults to "
+                    "transcribe.<provider>.diarize. Supported by xAI and ElevenLabs."
+                ),
+            },
+            "tag_audio_events": {
+                "type": "boolean",
+                "description": (
+                    "Tag non-speech events such as (laughter) or (applause). Defaults "
+                    "to transcribe.elevenlabs.tag_audio_events. ElevenLabs only."
                 ),
             },
             "output_path": {
@@ -103,12 +138,31 @@ def _handle_transcribe_audio(args: Dict[str, Any], **kwargs: Any) -> str:
         task_id = str(kwargs.get("task_id") or "default")
         host_path = transcript_store.resolve_input_path(raw_path, task_id)
 
-        model = args.get("model")
-        model = str(model).strip() if isinstance(model, str) and model.strip() else None
+        language = args.get("language")
+        language = (
+            str(language).strip()
+            if isinstance(language, str) and language.strip()
+            else None
+        )
+
+        prompt = args.get("prompt")
+        prompt = str(prompt) if isinstance(prompt, str) else None
+
+        diarize = args.get("diarize")
+        diarize = bool(diarize) if isinstance(diarize, bool) else None
+
+        tag_audio_events = args.get("tag_audio_events")
+        tag_audio_events = (
+            bool(tag_audio_events) if isinstance(tag_audio_events, bool) else None
+        )
 
         result = stt_backend.transcribe(
             host_path,
-            model=model,
+            language=language,
+            prompt=prompt,
+            diarize=diarize,
+            tag_audio_events=tag_audio_events,
+            speaker_labels=_truthy(_SETTINGS.get("speaker_labels", True)),
             max_file_mb=_SETTINGS.get("max_file_mb"),
         )
         if not result.get("success"):
@@ -151,6 +205,9 @@ def register(ctx) -> None:
                     get_config("output_dir", default="transcripts") or "transcripts"
                 ),
                 "max_file_mb": int(get_config("max_file_mb", default=25) or 25),
+                "speaker_labels": _truthy(
+                    get_config("speaker_labels", default=True)
+                ),
             }
         except Exception:
             logger.debug("Could not read plugin settings; using defaults", exc_info=True)

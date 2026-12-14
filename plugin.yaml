@@ -25,3 +25,10 @@ config_schema:
     description: >-
       Refuse audio files larger than this. Remote STT providers typically cap
       uploads at 25 MB.
+  speaker_labels:
+    type: bool
+    default: true
+    label: "Mark different speakers"
+    description: >-
+      When diarization is enabled, prefix each speaker's text with a
+      [Speaker N] label. Set to false to return the plain transcript.

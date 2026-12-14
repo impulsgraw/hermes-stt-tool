@@ -79,6 +79,12 @@ _MIME_TYPES = {
     ".silk": "audio/silk",
 }
 
+# Which remote providers accept each optional request field. Used to fail loudly
+# instead of silently dropping an option the configured model cannot honor.
+PROMPT_PROVIDERS = frozenset({"openai", "openrouter", "groq", "mistral", "deepinfra"})
+DIARIZE_PROVIDERS = frozenset({"xai", "elevenlabs"})
+TAG_AUDIO_EVENTS_PROVIDERS = frozenset({"elevenlabs"})
+
 
 # ---------------------------------------------------------------------------
 # Config and credential helpers
@@ -197,9 +203,8 @@ def _resolve_provider(config: dict) -> str:
     return "none"
 
 
-def _resolve_model(provider: str, config: dict, override: Optional[str]) -> str:
-    if override:
-        return str(override).strip()
+def _resolve_model(provider: str, config: dict) -> str:
+    """The model is always taken from config; the tool call cannot override it."""
     section = _section(config, provider)
     key = "model_id" if provider == "elevenlabs" else "model"
     value = str(section.get(key) or "").strip()
@@ -219,7 +224,15 @@ def _resolve_model(provider: str, config: dict, override: Optional[str]) -> str:
     return DEFAULT_MODELS.get(provider, "")
 
 
-def _resolve_language(provider: str, config: dict) -> Optional[str]:
+def _resolve_language(
+    provider: str, config: dict, override: Optional[str] = None
+) -> Optional[str]:
+    """Language hint. ``override`` wins; ``"auto"``/blank forces auto-detection."""
+    if override is not None:
+        value = str(override).strip()
+        if not value or value.lower() == "auto":
+            return None
+        return value
     section = _section(config, provider)
     keys = ("language", "language_code") if provider == "elevenlabs" else ("language",)
     for key in keys:
@@ -232,6 +245,60 @@ def _resolve_language(provider: str, config: dict) -> Optional[str]:
     value = os.environ.get("HERMES_LOCAL_STT_LANGUAGE")
     if value and value.strip():
         return value.strip()
+    return None
+
+
+def _resolve_prompt(config: dict, override: Optional[str] = None) -> Optional[str]:
+    """Vocabulary hint. ``override`` wins; an empty override clears the config prompt."""
+    if override is not None:
+        value = str(override).strip()
+        return value or None
+    value = config.get("prompt")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _resolve_diarize(
+    provider: str, config: dict, override: Optional[bool] = None
+) -> bool:
+    if override is not None:
+        return bool(override)
+    return _truthy(_section(config, provider).get("diarize", False))
+
+
+def _resolve_tag_audio_events(
+    provider: str, config: dict, override: Optional[bool] = None
+) -> bool:
+    if override is not None:
+        return bool(override)
+    return _truthy(_section(config, provider).get("tag_audio_events", False))
+
+
+def _unsupported_option(
+    option: str, provider: str, model: str, supported: frozenset
+) -> str:
+    return (
+        f"{option} is not supported by provider '{provider}' (model '{model}'). "
+        f"Supported providers: {', '.join(sorted(supported))}. "
+        f"Remove the {option} argument or change transcribe.provider in config.yaml."
+    )
+
+
+def _validate_options(
+    provider: str,
+    model: str,
+    prompt: Optional[str],
+    diarize: bool,
+    tag_audio_events: bool,
+) -> Optional[str]:
+    """Return a detailed error when the configured model cannot honor an option."""
+    if prompt and provider not in PROMPT_PROVIDERS:
+        return _unsupported_option("prompt", provider, model, PROMPT_PROVIDERS)
+    if diarize and provider not in DIARIZE_PROVIDERS:
+        return _unsupported_option("diarize", provider, model, DIARIZE_PROVIDERS)
+    if tag_audio_events and provider not in TAG_AUDIO_EVENTS_PROVIDERS:
+        return _unsupported_option(
+            "tag_audio_events", provider, model, TAG_AUDIO_EVENTS_PROVIDERS
+        )
     return None
 
 
@@ -297,20 +364,48 @@ def _validate_audio(path: str, max_size: int = MAX_FILE_SIZE) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
-def transcribe(file_path: str, model: Optional[str] = None, max_file_mb: Optional[int] = None) -> dict:
+def transcribe(
+    file_path: str,
+    *,
+    language: Optional[str] = None,
+    prompt: Optional[str] = None,
+    diarize: Optional[bool] = None,
+    tag_audio_events: Optional[bool] = None,
+    speaker_labels: bool = True,
+    max_file_mb: Optional[int] = None,
+) -> dict:
     """Transcribe *file_path* and return ``{success, transcript, error?, provider?}``.
 
     Reads the plugin's own ``transcribe`` config section.  Remote providers are
     implemented directly; local Whisper and command providers are not.
+
+    ``language``/``prompt``/``diarize``/``tag_audio_events`` are per-call
+    overrides.  ``None`` means "use the config value"; ``language="auto"``
+    forces auto-detection.  The model and provider always come from config.
     """
     limit = int(max_file_mb) * 1024 * 1024 if max_file_mb else MAX_FILE_SIZE
     error = _read_block_error(file_path) or _validate_audio(file_path, limit)
     if error:
         return _error(error)
-    return _transcribe_with_config(file_path, model)
+    return _transcribe_with_config(
+        file_path,
+        language=language,
+        prompt=prompt,
+        diarize=diarize,
+        tag_audio_events=tag_audio_events,
+        speaker_labels=speaker_labels,
+    )
 
 
-def _transcribe_with_config(file_path: str, model: Optional[str]) -> dict:
+def _transcribe_with_config(
+    file_path: str,
+    *,
+    language: Optional[str] = None,
+    prompt: Optional[str] = None,
+    diarize: Optional[bool] = None,
+    tag_audio_events: Optional[bool] = None,
+    speaker_labels: bool = True,
+) -> dict:
     config = _transcribe_section(_load_config())
     if not _truthy(config.get("enabled", True)):
         return _error("Transcription is disabled in config.yaml (transcribe.enabled: false).")
@@ -339,15 +434,55 @@ def _transcribe_with_config(file_path: str, model: Optional[str]) -> dict:
             f"{', '.join(sorted(DEFAULT_MODELS))}."
         )
 
+    model = _resolve_model(provider, config)
+    resolved_language = _resolve_language(provider, config, language)
+    resolved_prompt = _resolve_prompt(config, prompt)
+    resolved_diarize = _resolve_diarize(provider, config, diarize)
+    resolved_tag_audio_events = _resolve_tag_audio_events(
+        provider, config, tag_audio_events
+    )
+    option_error = _validate_options(
+        provider,
+        model,
+        resolved_prompt,
+        resolved_diarize,
+        resolved_tag_audio_events,
+    )
+    if option_error:
+        return _error(option_error)
+
     try:
         if provider in ("openai", "openrouter", "groq", "deepinfra", "mistral"):
-            return _transcribe_openai_compatible(file_path, provider, model, config)
+            return _transcribe_openai_compatible(
+                file_path,
+                provider,
+                config,
+                language=resolved_language,
+                prompt=resolved_prompt,
+            )
         if provider == "xai":
-            return _transcribe_xai(file_path, model, config)
+            return _transcribe_xai(
+                file_path,
+                config,
+                language=resolved_language,
+                diarize=resolved_diarize,
+                speaker_labels=speaker_labels,
+            )
         if provider == "elevenlabs":
-            return _transcribe_elevenlabs(file_path, model, config)
+            return _transcribe_elevenlabs(
+                file_path,
+                config,
+                language=resolved_language,
+                diarize=resolved_diarize,
+                tag_audio_events=resolved_tag_audio_events,
+                speaker_labels=speaker_labels,
+            )
         if provider == "gemini":
-            return _transcribe_gemini(file_path, model, config)
+            return _transcribe_gemini(
+                file_path,
+                config,
+                language=resolved_language,
+            )
     except Exception as exc:
         logger.exception("STT provider %s failed", provider)
         return _error(f"{provider} transcription failed: {exc}")
@@ -357,12 +492,8 @@ def _transcribe_with_config(file_path: str, model: Optional[str]) -> dict:
 def _transcribe_openai_compatible(
     file_path: str,
     provider: str,
-    model: Optional[str],
     config: dict,
     *,
-    api_key: Optional[str] = None,
-    base_url: Optional[str] = None,
-    model_name: Optional[str] = None,
     language: Optional[str] = None,
     prompt: Optional[str] = None,
 ) -> dict:
@@ -370,27 +501,23 @@ def _transcribe_openai_compatible(
     import requests  # type: ignore
 
     section = _section(config, provider)
-    key = api_key or _resolve_key(provider, config)
+    key = _resolve_key(provider, config)
     if not key:
         envs = ", ".join(KEY_ENV.get(provider, ())) or "an API key"
         return _error(f"{provider} STT needs {envs}.")
     resolved_base = str(
-        base_url
-        or section.get("base_url")
+        section.get("base_url")
         or os.environ.get(f"{provider.upper()}_BASE_URL")
         or DEFAULT_BASE_URLS.get(provider, "")
     ).strip().rstrip("/")
     if not resolved_base:
         return _error(f"No base URL configured for {provider} STT.")
-    resolved_model = model_name or _resolve_model(provider, config, model)
+    resolved_model = _resolve_model(provider, config)
     if not resolved_model:
         return _error(
             f"No {provider} STT model configured. Set transcribe.{provider}.model in config.yaml."
         )
 
-    language = language or _resolve_language(provider, config)
-    if prompt is None:
-        prompt = config.get("prompt")
     prompt = prompt.strip() if isinstance(prompt, str) and prompt.strip() else None
     timeout = _config_number(section, "timeout", DEFAULT_TIMEOUT)
 
@@ -431,7 +558,14 @@ def _transcribe_openai_compatible(
     return {"success": True, "transcript": text, "provider": provider}
 
 
-def _transcribe_xai(file_path: str, model: Optional[str], config: dict) -> dict:
+def _transcribe_xai(
+    file_path: str,
+    config: dict,
+    *,
+    language: Optional[str] = None,
+    diarize: bool = False,
+    speaker_labels: bool = True,
+) -> dict:
     import requests  # type: ignore
 
     section = _section(config, "xai")
@@ -450,15 +584,15 @@ def _transcribe_xai(file_path: str, model: Optional[str], config: dict) -> dict:
         or os.environ.get("XAI_STT_BASE_URL")
         or DEFAULT_BASE_URLS["xai"]
     ).strip().rstrip("/")
-    model_name = _resolve_model("xai", config, model)
-    language = _resolve_language("xai", config) or ""
+    model_name = _resolve_model("xai", config)
+    language = language or ""
 
     data: Dict[str, str] = {"model": model_name}
     if language:
         data["language"] = language
         if _truthy(section.get("format", True)):
             data["format"] = "true"
-    if _truthy(section.get("diarize", False)):
+    if diarize:
         data["diarize"] = "true"
 
     with open(file_path, "rb") as fh:
@@ -471,7 +605,11 @@ def _transcribe_xai(file_path: str, model: Optional[str], config: dict) -> dict:
         )
     if response.status_code != 200:
         return _error(f"xAI STT error (HTTP {response.status_code}): {_response_detail(response)}")
-    text = _extract_text(response)
+    text = (
+        _extract_diarized_text(response)
+        if diarize and speaker_labels
+        else _extract_text(response)
+    )
     if not text:
         return {
             "success": False,
@@ -483,7 +621,15 @@ def _transcribe_xai(file_path: str, model: Optional[str], config: dict) -> dict:
     return {"success": True, "transcript": text, "provider": "xai"}
 
 
-def _transcribe_elevenlabs(file_path: str, model: Optional[str], config: dict) -> dict:
+def _transcribe_elevenlabs(
+    file_path: str,
+    config: dict,
+    *,
+    language: Optional[str] = None,
+    diarize: bool = False,
+    tag_audio_events: bool = False,
+    speaker_labels: bool = True,
+) -> dict:
     import requests  # type: ignore
 
     section = _section(config, "elevenlabs")
@@ -496,13 +642,13 @@ def _transcribe_elevenlabs(file_path: str, model: Optional[str], config: dict) -
         or os.environ.get("ELEVENLABS_STT_BASE_URL")
         or DEFAULT_BASE_URLS["elevenlabs"]
     ).strip().rstrip("/")
-    model_name = _resolve_model("elevenlabs", config, model)
-    language = _resolve_language("elevenlabs", config) or ""
+    model_name = _resolve_model("elevenlabs", config)
+    language = language or ""
 
     data: Dict[str, str] = {
         "model_id": model_name,
-        "tag_audio_events": str(_truthy(section.get("tag_audio_events", False))).lower(),
-        "diarize": str(_truthy(section.get("diarize", False))).lower(),
+        "tag_audio_events": str(tag_audio_events).lower(),
+        "diarize": str(diarize).lower(),
     }
     if language:
         data["language_code"] = language
@@ -519,7 +665,11 @@ def _transcribe_elevenlabs(file_path: str, model: Optional[str], config: dict) -
         return _error(
             f"ElevenLabs STT error (HTTP {response.status_code}): {_response_detail(response)}"
         )
-    text = _extract_text(response)
+    text = (
+        _extract_diarized_text(response)
+        if diarize and speaker_labels
+        else _extract_text(response)
+    )
     if not text:
         return {
             "success": False,
@@ -531,7 +681,12 @@ def _transcribe_elevenlabs(file_path: str, model: Optional[str], config: dict) -
     return {"success": True, "transcript": text, "provider": "elevenlabs"}
 
 
-def _transcribe_gemini(file_path: str, model: Optional[str], config: dict) -> dict:
+def _transcribe_gemini(
+    file_path: str,
+    config: dict,
+    *,
+    language: Optional[str] = None,
+) -> dict:
     import requests  # type: ignore
 
     section = _section(config, "gemini")
@@ -540,8 +695,7 @@ def _transcribe_gemini(file_path: str, model: Optional[str], config: dict) -> di
         return _error("Gemini STT needs GEMINI_API_KEY or GOOGLE_API_KEY.")
 
     base_url = str(section.get("base_url") or DEFAULT_BASE_URLS["gemini"]).strip().rstrip("/")
-    model_name = _resolve_model("gemini", config, model)
-    language = _resolve_language("gemini", config)
+    model_name = _resolve_model("gemini", config)
 
     with open(file_path, "rb") as fh:
         encoded = base64.b64encode(fh.read()).decode("ascii")
@@ -611,6 +765,73 @@ def _extract_text(response: Any) -> str:
             if error:
                 raise ValueError(str(error))
     return _unwrap_json_text(str(response.text or "")).strip()
+
+
+def _extract_diarized_text(response: Any) -> str:
+    """Format a diarized JSON response as ``[Speaker N] text`` blocks.
+
+    xAI and ElevenLabs return speaker metadata in ``segments``/``utterances``/
+    ``words`` while the top-level ``text`` stays plain. When the provider sent
+    no such metadata, fall back to the plain transcript.
+    """
+    try:
+        body = response.json()
+    except Exception:
+        return _extract_text(response)
+    if not isinstance(body, dict):
+        return _extract_text(response)
+
+    items: Optional[list] = None
+    for key in ("segments", "utterances", "words"):
+        value = body.get(key)
+        if isinstance(value, list) and value:
+            items = value
+            break
+    if not items:
+        return _extract_text(response)
+
+    blocks: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text") or item.get("word") or item.get("content") or ""
+        if not isinstance(text, str) or not text.strip():
+            continue
+        speaker = item.get("speaker")
+        if speaker is None:
+            speaker = item.get("speaker_id")
+        if speaker is None:
+            speaker = item.get("speaker_label")
+        if speaker is None:
+            speaker = item.get("channel")
+        label = _speaker_label(speaker)
+        if blocks and blocks[-1][0] == label:
+            blocks[-1] = (label, _join_text(blocks[-1][1], text))
+        else:
+            blocks.append((label, text.strip()))
+
+    if not blocks:
+        return _extract_text(response)
+    return "\n".join(f"[{label}] {text}" for label, text in blocks)
+
+
+def _speaker_label(value: Any) -> str:
+    if value is None:
+        return "Speaker"
+    text = str(value).strip()
+    if text.lower().startswith("speaker_"):
+        text = text[len("speaker_"):]
+    return f"Speaker {text}" if text else "Speaker"
+
+
+def _join_text(left: str, right: str) -> str:
+    """Join transcript fragments without a space before punctuation."""
+    right = right.strip()
+    if not right:
+        return left
+    if right[0] in ",.!?;:%)]}":
+        return left.rstrip() + right
+    return left.rstrip() + " " + right
 
 
 def _unwrap_json_text(text: str) -> str:
